@@ -211,6 +211,33 @@ const MSG_OVER: u32 = WM_APP + 10;
 /// The hooks' thread, and when the mouse hook was last called (GetTickCount).
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static HOOK_SEEN: AtomicU32 = AtomicU32::new(0);
+/// Since when (GetTickCount, 0: not) the menus' thread has had a right-click to answer
+/// or is in a call that can take long (a command run, a submenu filled). Busy for long,
+/// right-clicks go to Explorer: they once queued up behind a stuck call, nothing showed,
+/// and they all came out at once, long after.
+static BUSY_AT: AtomicU32 = AtomicU32::new(0);
+/// Busy longer than this: Explorer gets the right-click.
+const BUSY_MS: u32 = 400;
+/// A right-click answered later than this is dropped (it came out of a queue).
+const STALE_MS: u32 = 1200;
+
+fn busy_from(tick: u32) {
+    let _ = BUSY_AT.compare_exchange(0, tick.max(1), Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Busy until dropped.
+struct Busy;
+impl Busy {
+    fn new() -> Busy {
+        busy_from(unsafe { GetTickCount() });
+        Busy
+    }
+}
+impl std::ops::Drop for Busy {
+    fn drop(&mut self) {
+        BUSY_AT.store(0, Ordering::Relaxed);
+    }
+}
 const TIMER_SWITCH: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM: usize = 2;
@@ -585,7 +612,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         if info.dwExtraInfo != TAG {
             match wp.0 as u32 {
                 WM_RBUTTONDOWN => {
-                    if INTERCEPT.load(Ordering::Relaxed) {
+                    let since = BUSY_AT.load(Ordering::Relaxed);
+                    let busy = since != 0 && GetTickCount().wrapping_sub(since) > BUSY_MS;
+                    if INTERCEPT.load(Ordering::Relaxed) && !busy {
                         if let Some(view) = file_view_at(info.pt) {
                             PENDING.store(view.0 as isize, Ordering::Relaxed);
                             return LRESULT(1);
@@ -598,7 +627,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                 WM_RBUTTONUP => {
                     let view = PENDING.swap(0, Ordering::Relaxed);
                     if view != 0 {
-                        post(MSG_REQUEST, view as usize, pack(info.pt));
+                        // When it was let go, in the high half (the point is the low half).
+                        let now = GetTickCount();
+                        busy_from(now);
+                        post(MSG_REQUEST, view as usize, LPARAM(pack(info.pt).0 | ((now as isize) << 32)));
                         return LRESULT(1);
                     }
                 }
@@ -663,8 +695,9 @@ fn hand_back() {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, dwExtraInfo: TAG, ..Default::default() } },
     };
-    unsafe {
-        SendInput(&[input(MOUSEEVENTF_RIGHTDOWN), input(MOUSEEVENTF_RIGHTUP)], std::mem::size_of::<INPUT>() as i32);
+    let sent = unsafe { SendInput(&[input(MOUSEEVENTF_RIGHTDOWN), input(MOUSEEVENTF_RIGHTUP)], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 2 {
+        eprintln!("[kasumi] context menu: the right-click couldn't be handed back ({sent} of 2 sent): {}", windows::core::Error::from_win32());
     }
 }
 
@@ -672,7 +705,7 @@ fn hand_back() {
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        MSG_REQUEST => request(HWND(wp.0 as _), unpack(lp)),
+        MSG_REQUEST => request(HWND(wp.0 as _), unpack(lp), (lp.0 >> 32) as u32),
         MSG_OUTSIDE => outside(unpack(lp), wp.0 == 1),
         MSG_KEY => key(VIRTUAL_KEY(wp.0 as u16)),
         MSG_FOREGROUND => foreground(HWND(wp.0 as _)),
@@ -740,20 +773,70 @@ fn look(cfg: Option<&crate::config::Config>) -> Look {
     Look::from_theme(&theme, false)
 }
 
-fn request(defview: HWND, pt: POINT) {
+thread_local! {
+    /// What holds the menus' state while it calls out (a shell extension filling a
+    /// submenu): said in the log if it never comes back.
+    static BUSY: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// The menus' state is held further up and never let go (a shell call that never came
+/// back, pumping messages meanwhile): menus were built but none could show, with
+/// nothing said, until Kasumi restarted. Explorer gets this click, and the helper
+/// ends; Kasumi starts a new one at once (watch).
+fn stuck() -> bool {
+    if UI.with(|u| u.try_borrow_mut().is_ok()) || !INTERCEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let what = BUSY.with(|b| b.get());
+    eprintln!("[kasumi] context menu: stuck{}; Explorer's menu, and the helper starts again", if what.is_empty() { String::new() } else { format!(" in {what}") });
+    hand_back();
+    std::thread::spawn(|| {
+        // Explorer takes the click first.
+        std::thread::sleep(Duration::from_millis(300));
+        unsafe {
+            let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 3);
+        }
+    });
+    true
+}
+
+fn request(defview: HWND, pt: POINT, at: u32) {
+    let _busy = Busy;
+    let waited = unsafe { GetTickCount() }.wrapping_sub(at);
+    if waited > STALE_MS {
+        eprintln!("[kasumi] context menu: a right-click waited {waited} ms (busy); dropped");
+        return;
+    }
+    if stuck() {
+        return;
+    }
     close();
-    let Some(target) = shell::find_view(defview) else {
-        eprintln!("[kasumi] context menu: view not found; Explorer's menu instead");
+    // Each step that takes long is logged by name (what kept the menus waiting).
+    let mut step_at = Instant::now();
+    let mut slow = |what: &str| {
+        let ms = step_at.elapsed().as_millis();
+        if ms > 300 {
+            eprintln!("[kasumi] context menu: slow: {what} took {ms} ms");
+        }
+        step_at = Instant::now();
+    };
+    let found = shell::find_view(defview);
+    slow("finding the folder's view (Explorer's window list)");
+    let Some(target) = found else {
+        eprintln!("[kasumi] context menu: view not found ({}); Explorer's menu instead", shell::find_view_report(defview));
         hand_back();
         return;
     };
     let hit = shell::select_under(&target, pt);
+    slow("finding the item under the cursor (UI Automation)");
     if matches!(hit, Hit::Other) {
         hand_back();
         return;
     }
     let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-    let Some(built) = shell::build(&target, &hit, shift) else {
+    let built = shell::build(&target, &hit, shift);
+    slow("asking Windows for the menu (shell extensions)");
+    let Some(built) = built else {
         eprintln!("[kasumi] context menu: no entries; Explorer's menu instead");
         hand_back();
         return;
@@ -774,6 +857,7 @@ fn request(defview: HWND, pt: POINT) {
         None => None,
     };
     let entries = layout::arrange(&menu_cfg, built.entries.clone(), &built.ctx, Some(&target), &children);
+    slow("arranging it (submenus lifted out of it filled by Windows)");
     eprintln!("[kasumi] context menu: {} ({} entries)", built.ctx.kind.name(), entries.len());
     show(entries, pt, Some((target, built)), None, None, None, look, icons, anim);
 }
@@ -992,7 +1076,11 @@ fn open_sub(u: &mut Ui, li: usize, row: usize, first: bool) {
                 (None, Some(b)) => (b, None),
                 _ => return,
             };
+            BUSY.with(|b| b.set("a submenu being filled by Windows' menu (Open with, Send to, New...)"));
+            let busy = Busy::new();
             let items = built.populate(h, pos);
+            drop(busy);
+            BUSY.with(|b| b.set(""));
             // Remembered for the editor (by the submenu's own key), then arranged by its rules.
             if !entry.key.is_empty() {
                 remember(&format!("sub:{}", entry.key), &items);
@@ -1090,6 +1178,7 @@ fn choose(u: &mut Ui, li: usize, row: usize) -> Option<(Open, Run)> {
 
 fn run(chosen: Option<(Open, Run)>) {
     let Some((open, run)) = chosen else { return };
+    let _busy = Busy::new();
     match (run, &open.shell, &open.app) {
         (Run::Shell(off, verb), Some((t, b)), _) => b.invoke(t, off, &verb, open.pt),
         // An app in the launcher: Start's pins are read again after a pin or unpin (its
@@ -1264,7 +1353,9 @@ fn timer(id: usize) {
                 }
                 more || !u.closing.is_empty()
             })
-            .unwrap_or(false);
+            // Busy (a shell call further up pumping messages): tried again, not given up
+            // (menus then stayed on screen, invisible, half open or half closed).
+            .unwrap_or(true);
             if more {
                 animate();
             }

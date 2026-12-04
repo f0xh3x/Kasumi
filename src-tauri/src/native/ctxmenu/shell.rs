@@ -188,6 +188,33 @@ pub fn find_view(defview: HWND) -> Option<Target> {
     }
 }
 
+/// Why `find_view` found nothing for `defview`, for the log: Explorer's windows and the
+/// view each has (or where asking it failed).
+pub fn find_view_report(defview: HWND) -> String {
+    unsafe {
+        let root = GetAncestor(defview, GA_ROOT);
+        let mut out = format!("clicked view {:#x} in {} {:#x};", defview.0 as isize, class_name(root), root.0 as isize);
+        let windows: IShellWindows = match CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) {
+            Ok(w) => w,
+            Err(e) => return format!("{out} ShellWindows: {e}"),
+        };
+        let n = windows.Count().unwrap_or(-1);
+        out += &format!(" {n} Explorer windows:");
+        for i in 0..n.max(0) {
+            let step = || -> std::result::Result<String, String> {
+                let disp = windows.Item(&VARIANT::from(i)).map_err(|e| format!("item: {e}"))?;
+                let sp: IServiceProvider = disp.cast().map_err(|e| format!("provider: {e}"))?;
+                let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser).map_err(|e| format!("browser: {e}"))?;
+                let sv = browser.QueryActiveShellView().map_err(|e| format!("view: {e}"))?;
+                let h = sv.GetWindow().map_err(|e| format!("window: {e}"))?;
+                Ok(format!("{:#x} in {:#x}", h.0 as isize, GetAncestor(h, GA_ROOT).0 as isize))
+            };
+            out += &format!(" [{}]", step().unwrap_or_else(|e| e));
+        }
+        out
+    }
+}
+
 /// The view's items window (Explorer's DirectUIHWND, the desktop's SysListView32).
 fn items_window(defview: HWND) -> Option<HWND> {
     unsafe {
