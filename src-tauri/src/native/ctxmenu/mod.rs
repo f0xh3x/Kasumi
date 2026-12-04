@@ -206,6 +206,8 @@ const MSG_MOVE: u32 = WM_APP + 7;
 const MSG_CLICK: u32 = WM_APP + 8;
 /// To the hooks' thread: set the hooks again (Windows dropped them).
 const MSG_REHOOK: u32 = WM_APP + 9;
+/// A popup over an Explorer window (wParam): logged once per kind.
+const MSG_OVER: u32 = WM_APP + 10;
 /// The hooks' thread, and when the mouse hook was last called (GetTickCount).
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static HOOK_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -491,14 +493,17 @@ fn explorer_root(h: HWND) -> bool {
     matches!(class_name(h).as_str(), "CabinetWClass" | "Progman" | "WorkerW")
 }
 
-/// The top-level window under `pt`, from where windows are alone. WindowFromPoint
-/// asks the app under the cursor (WM_NCHITTEST): a busy one (Illustrator) kept the
-/// hook waiting until Windows dropped it. See-through windows (layered ones, but
-/// Explorer's) and hidden ones are passed over.
-fn top_level_at(pt: POINT) -> Option<HWND> {
+/// The top-level window under `pt` from `h` down (the topmost: `None`), from where
+/// windows are alone. WindowFromPoint asks the app under the cursor (WM_NCHITTEST): a
+/// busy one (Illustrator) kept the hook waiting until Windows dropped it. See-through
+/// windows (layered ones, but Explorer's) and hidden ones are passed over.
+fn top_level_at(pt: POINT, from: Option<HWND>) -> Option<HWND> {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     unsafe {
-        let mut h = GetTopWindow(None).ok()?;
+        let mut h = match from {
+            Some(h) => h,
+            None => GetTopWindow(None).ok()?,
+        };
         loop {
             let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
             let mut r = windows::Win32::Foundation::RECT::default();
@@ -524,13 +529,32 @@ fn top_level_at(pt: POINT) -> Option<HWND> {
 /// The file view (its SHELLDLL_DefView) under `pt`: an Explorer folder window's items
 /// or the desktop's, not its navigation pane, address bar or another app's dialog.
 fn file_view_at(pt: POINT) -> Option<HWND> {
-    // Only Explorer's windows are asked anything (another app's never: see top_level_at).
-    if !top_level_at(pt).is_some_and(explorer_root) {
-        return None;
+    let root = top_level_at(pt, None)?;
+    if !explorer_root(root) {
+        // An app's window (a caption or a sizing border) is solid: the click is the
+        // app's, and it's never asked anything (see top_level_at).
+        let style = unsafe { GetWindowLongW(root, GWL_STYLE) } as u32;
+        let solid = style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0;
+        // Is an Explorer window under it at all? (Most right-clicks: no, the app's own.)
+        let mut below = unsafe { GetWindow(root, GW_HWNDNEXT).ok() };
+        loop {
+            let Some(next) = below.and_then(|b| top_level_at(pt, Some(b))) else { return None };
+            if explorer_root(next) {
+                break;
+            }
+            below = unsafe { GetWindow(next, GW_HWNDNEXT).ok() };
+        }
+        post(MSG_OVER, root.0 as usize, LPARAM(solid as isize));
+        if solid {
+            return None;
+        }
+        // A bare popup over an Explorer window (an overlay that may let clicks through,
+        // which only Windows knows): asked as before.
     }
     unsafe {
         let h = WindowFromPoint(pt);
         if h.is_invalid() || !matches!(class_name(h).as_str(), "DirectUIHWND" | "SysListView32") {
+            post(MSG_OVER, h.0 as usize, LPARAM(2));
             return None;
         }
         let parent = GetParent(h).ok()?;
@@ -656,10 +680,39 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         MSG_POPUP => popup(HWND(wp.0 as _)),
         MSG_MOVE => tray_move(unpack(lp)),
         MSG_CLICK => tray_click_at(unpack(lp)),
+        MSG_OVER => over_explorer(HWND(wp.0 as _), lp.0),
         WM_TIMER => timer(wp.0),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
+}
+
+thread_local! {
+    static OVERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Logs (once per kind) what a right-click over an Explorer window found instead of its
+/// files: a popup over it (0: Windows is asked), an app's window over it (1: the app's
+/// click), another part of Explorer or something Windows says is there (2).
+fn over_explorer(h: HWND, what: isize) {
+    let class = class_name(h);
+    let app = crate::win::window_process(h);
+    let says = match what {
+        0 => "a popup lies over Explorer (Windows asked)",
+        1 => "an app's window lies over Explorer (its click)",
+        _ => "Windows says this is under the cursor, not files",
+    };
+    let kind = format!("{says}: {class} ({app})");
+    if OVERS.with(|o| {
+        let mut o = o.borrow_mut();
+        let new = !o.contains(&kind);
+        if new {
+            o.push(kind.clone());
+        }
+        new
+    }) {
+        eprintln!("[kasumi] context menu: {kind}");
+    }
 }
 
 fn close() {
@@ -721,6 +774,7 @@ fn request(defview: HWND, pt: POINT) {
         None => None,
     };
     let entries = layout::arrange(&menu_cfg, built.entries.clone(), &built.ctx, Some(&target), &children);
+    eprintln!("[kasumi] context menu: {} ({} entries)", built.ctx.kind.name(), entries.len());
     show(entries, pt, Some((target, built)), None, None, None, look, icons, anim);
 }
 
