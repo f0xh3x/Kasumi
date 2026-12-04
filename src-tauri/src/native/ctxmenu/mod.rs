@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -203,6 +204,11 @@ const MSG_POPUP: u32 = WM_APP + 6;
 /// (that app's menu has the mouse, so Kasumi's windows hear nothing themselves).
 const MSG_MOVE: u32 = WM_APP + 7;
 const MSG_CLICK: u32 = WM_APP + 8;
+/// To the hooks' thread: set the hooks again (Windows dropped them).
+const MSG_REHOOK: u32 = WM_APP + 9;
+/// The hooks' thread, and when the mouse hook was last called (GetTickCount).
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static HOOK_SEEN: AtomicU32 = AtomicU32::new(0);
 const TIMER_SWITCH: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM: usize = 2;
@@ -339,6 +345,7 @@ pub fn helper(app_pid: u32) {
     }
     INTERCEPT.store(true, Ordering::Relaxed);
     std::thread::spawn(|| hooks());
+    std::thread::spawn(hook_watchdog);
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -420,14 +427,57 @@ fn set_open(on: bool) {
 
 fn hooks() {
     unsafe {
+        HOOK_THREAD.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
         let module = GetModuleHandleW(None).ok().map(Into::into);
-        if let Err(e) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) {
-            eprintln!("[kasumi] context menu: mouse hook failed: {e}");
-            return;
-        }
-        let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0);
+        let set = || {
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+            if let Err(e) = &mouse {
+                eprintln!("[kasumi] context menu: mouse hook failed: {e}");
+            }
+            (mouse.ok(), SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0).ok())
+        };
+        let mut hooks = set();
+        HOOK_SEEN.store(GetTickCount(), Ordering::Relaxed);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == MSG_REHOOK {
+                for h in [hooks.0, hooks.1].into_iter().flatten() {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                hooks = set();
+                HOOK_SEEN.store(GetTickCount(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Windows drops a low-level hook that once answers too late, without a word, and
+/// right-clicks then stayed Explorer's until Kasumi restarted. The mouse moving
+/// while the hook hears nothing gives it away: it's set again.
+fn hook_watchdog() {
+    let cursor = || {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        (p.x, p.y)
+    };
+    let mut last = cursor();
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let now = cursor();
+        let tick = unsafe { GetTickCount() };
+        let mut input = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let recent = unsafe { GetLastInputInfo(&mut input) }.as_bool() && tick.wrapping_sub(input.dwTime) < 2500;
+        let silent = tick.wrapping_sub(HOOK_SEEN.load(Ordering::Relaxed)) > 3000;
+        if now != last && recent && silent {
+            eprintln!("[kasumi] context menu: Windows dropped the mouse hook; setting it again");
+            unsafe {
+                let _ = PostThreadMessageW(HOOK_THREAD.load(Ordering::Relaxed), MSG_REHOOK, WPARAM(0), LPARAM(0));
+            }
+            HOOK_SEEN.store(tick, Ordering::Relaxed);
+        }
+        last = now;
     }
 }
 
@@ -437,9 +487,47 @@ fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+fn explorer_root(h: HWND) -> bool {
+    matches!(class_name(h).as_str(), "CabinetWClass" | "Progman" | "WorkerW")
+}
+
+/// The top-level window under `pt`, from where windows are alone. WindowFromPoint
+/// asks the app under the cursor (WM_NCHITTEST): a busy one (Illustrator) kept the
+/// hook waiting until Windows dropped it. See-through windows (layered ones, but
+/// Explorer's) and hidden ones are passed over.
+fn top_level_at(pt: POINT) -> Option<HWND> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    unsafe {
+        let mut h = GetTopWindow(None).ok()?;
+        loop {
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if IsWindowVisible(h).as_bool()
+                && ex & WS_EX_TRANSPARENT.0 == 0
+                && GetWindowRect(h, &mut r).is_ok()
+                && pt.x >= r.left
+                && pt.x < r.right
+                && pt.y >= r.top
+                && pt.y < r.bottom
+            {
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+                if cloaked == 0 && (ex & WS_EX_LAYERED.0 == 0 || explorer_root(h)) {
+                    return Some(h);
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT).ok()?;
+        }
+    }
+}
+
 /// The file view (its SHELLDLL_DefView) under `pt`: an Explorer folder window's items
 /// or the desktop's, not its navigation pane, address bar or another app's dialog.
 fn file_view_at(pt: POINT) -> Option<HWND> {
+    // Only Explorer's windows are asked anything (another app's never: see top_level_at).
+    if !top_level_at(pt).is_some_and(explorer_root) {
+        return None;
+    }
     unsafe {
         let h = WindowFromPoint(pt);
         if h.is_invalid() || !matches!(class_name(h).as_str(), "DirectUIHWND" | "SysListView32") {
@@ -449,12 +537,12 @@ fn file_view_at(pt: POINT) -> Option<HWND> {
         if class_name(parent) != "SHELLDLL_DefView" {
             return None;
         }
-        let root = GetAncestor(h, GA_ROOT);
-        matches!(class_name(root).as_str(), "CabinetWClass" | "Progman" | "WorkerW").then_some(parent)
+        explorer_root(GetAncestor(h, GA_ROOT)).then_some(parent)
     }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    HOOK_SEEN.store(GetTickCount(), Ordering::Relaxed);
     if code == HC_ACTION as i32 {
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         if info.dwExtraInfo != TAG && TRAY_OPEN.load(Ordering::Relaxed) && OPEN.load(Ordering::Relaxed) {

@@ -616,6 +616,25 @@ pub fn app_windows(ours: &[isize]) -> Vec<(String, RECT)> {
             )
             .is_ok();
             if (visible || GetWindowRect(h, &mut r).is_ok()) && r.right > r.left && r.bottom > r.top {
+                // Apps that draw their own frame (Illustrator, Photoshop) report it maximized
+                // ~8px past their screen, into the next one, whose notch then moved aside
+                // for nothing. A few px over its own screen's edge is cut off; a window
+                // really dragged across two screens still counts on both.
+                const SLACK: i32 = 16;
+                if let Some(m) = monitor_rect(h) {
+                    if (1..=SLACK).contains(&(m.left - r.left)) {
+                        r.left = m.left;
+                    }
+                    if (1..=SLACK).contains(&(m.top - r.top)) {
+                        r.top = m.top;
+                    }
+                    if (1..=SLACK).contains(&(r.right - m.right)) {
+                        r.right = m.right;
+                    }
+                    if (1..=SLACK).contains(&(r.bottom - m.bottom)) {
+                        r.bottom = m.bottom;
+                    }
+                }
                 out.push((class, r));
             }
         }
